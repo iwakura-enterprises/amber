@@ -5,6 +5,8 @@ import org.gradle.api.Plugin
 import org.gradle.api.Project
 import org.gradle.api.artifacts.ResolvedDependency
 import org.gradle.api.artifacts.repositories.MavenArtifactRepository
+import org.gradle.api.file.DuplicatesStrategy
+import org.gradle.api.provider.HasMultipleValues
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.Internal
 import org.gradle.api.tasks.OutputFile
@@ -145,12 +147,25 @@ class AmberManifestTask extends DefaultTask {
 
 /**
  * Amber plugin
+ * <p></p>
+ * Jar tasks:
+ * <ul>
+ *     <li><code>jar</code> - normal jar, untouched by Amber</li>
+ *     <li><code>amberJar</code> - implementation dependencies shadowed into the jar, Amber dependencies written into
+ *     the MANIFEST.MF and downloaded by Amber at runtime</li>
+ *     <li><code>shadowJar</code> - normal fat jar, Amber dependencies are shadowed into the jar as well</li>
+ * </ul>
  */
 class Amber implements Plugin<Project> {
+
+    static final String AMBER_JAR_TASK_NAME = 'amberJar'
+    static final List<String> SHADOW_PLUGIN_IDS = ['com.github.johnrengelman.shadow', 'com.gradleup.shadow']
+    static final String SHADOW_JAR_CLASS = 'com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar'
+    static final List<String> SHADOW_EXCLUDES = ['META-INF/INDEX.LIST', 'META-INF/*.SF', 'META-INF/*.DSA', 'META-INF/*.RSA', 'module-info.class']
+
     @Override
     void apply(Project project) {
         def amberExtension = project.extensions.create('amber', AmberExtension)
-        // Inside the apply(Project project) method in Amber.groovy
         def amberConfiguration = project.configurations.create('amber')
 
         // Make sure the configuration is included in the compilation classpath
@@ -161,39 +176,106 @@ class Amber implements Plugin<Project> {
             project.dependencies.add('amber', dependencyNotation)
         }
 
-        // Configure jar tasks with Amber manifest
-        project.afterEvaluate {
-            // For all Jar tasks...
-            project.tasks.withType(Jar) { jarTask ->
-                def jarTaskName = jarTask.name
-
-                if (jarTaskName == 'sourcesJar' || jarTaskName == 'javadocJar') {
-                    // Skip sources and javadoc jars
-                    return
-                }
-
-                // ...create a dedicated task for adding amber manifest attributes
-                def manifestTaskName = "generate${jarTask.name.capitalize()}AmberManifest"
-                def manifestTask = project.tasks.create(manifestTaskName, AmberManifestTask) {
-                    amberConfigurationInternal = amberConfiguration
-                    amberExtensionInternal = amberExtension
-                    targetJarTaskNameInternal = jarTask.name
-                    group = 'amber'
-                    description = "Generates Amber manifest attributes for ${jarTask.name}"
-                }
-                jarTask.dependsOn(manifestTask)
-                jarTask.inputs.file(manifestTask.outputManifestFile)
-
-                // Apply the amber manifest attributes. This is needed
-                // in case of UP-TO-DATE skip of the amber manifest task.
-                jarTask.doFirst {
-                    Properties props = new Properties()
-                    manifestTask.outputManifestFile.withInputStream { stream ->
-                        props.load(stream)
-                    }
-                    manifest.attributes(props as Map)
-                }
+        // If the Shadow plugin is present, amberJar is a ShadowJar task and shadowJar bundles amber dependencies too
+        SHADOW_PLUGIN_IDS.each { pluginId ->
+            project.pluginManager.withPlugin(pluginId) {
+                configureShadow(project, pluginId, amberConfiguration)
             }
+        }
+
+        project.afterEvaluate {
+            // Without the Shadow plugin, fall back to a plain fat Jar task
+            if (!project.tasks.names.contains(AMBER_JAR_TASK_NAME)) {
+                registerFallbackAmberJar(project)
+            }
+
+            // Create a dedicated task for adding amber manifest attributes to amberJar
+            Jar amberJarTask = project.tasks.getByName(AMBER_JAR_TASK_NAME) as Jar
+            def manifestTask = project.tasks.create("generate${AMBER_JAR_TASK_NAME.capitalize()}AmberManifest", AmberManifestTask) {
+                amberConfigurationInternal = amberConfiguration
+                amberExtensionInternal = amberExtension
+                targetJarTaskNameInternal = AMBER_JAR_TASK_NAME
+                group = 'amber'
+                description = "Generates Amber manifest attributes for ${AMBER_JAR_TASK_NAME}"
+            }
+            amberJarTask.dependsOn(manifestTask)
+            amberJarTask.inputs.file(manifestTask.outputManifestFile)
+
+            // Apply the amber manifest attributes. This is needed
+            // in case of UP-TO-DATE skip of the amber manifest task.
+            amberJarTask.doFirst {
+                Properties props = new Properties()
+                manifestTask.outputManifestFile.withInputStream { stream ->
+                    props.load(stream)
+                }
+                manifest.attributes(props as Map)
+            }
+        }
+    }
+
+    /**
+     * Registers amberJar as a ShadowJar task (implementation only) and adds amber dependencies to shadowJar.
+     */
+    private static void configureShadow(Project project, String pluginId, def amberConfiguration) {
+        if (project.tasks.names.contains(AMBER_JAR_TASK_NAME)) {
+            // Already configured by the other shadow plugin id
+            return
+        }
+
+        Class shadowJarClass = project.plugins.findPlugin(pluginId).class.classLoader.loadClass(SHADOW_JAR_CLASS)
+        def runtimeClasspath = project.configurations.runtimeClasspath
+
+        project.tasks.register(AMBER_JAR_TASK_NAME, shadowJarClass) { task ->
+            task.group = 'amber'
+            task.description = 'Assembles a jar with implementation dependencies shadowed and Amber dependencies downloaded at runtime.'
+            task.archiveClassifier.set('amber')
+            task.manifest.inheritFrom(project.tasks.jar.manifest)
+            task.from(project.sourceSets.main.output)
+            setShadowConfigurations(task, [runtimeClasspath])
+            task.exclude(SHADOW_EXCLUDES)
+        }
+
+        // shadowJar produces a normal fat jar, including amber dependencies
+        project.tasks.named('shadowJar') { task ->
+            def current = task.configurations
+            if (current instanceof HasMultipleValues) {
+                current.add(amberConfiguration)
+            } else {
+                setShadowConfigurations(task, (current ?: []) + [amberConfiguration])
+            }
+        }
+    }
+
+    /**
+     * Sets ShadowJar's configurations, supporting both the List (Shadow 8.x) and Property (newer) API.
+     */
+    private static void setShadowConfigurations(def task, List configurations) {
+        def current = task.configurations
+        if (current instanceof HasMultipleValues) {
+            current.set(configurations)
+        } else {
+            task.configurations = configurations
+        }
+    }
+
+    /**
+     * Registers amberJar as a plain fat Jar task, used when the Shadow plugin is not applied.
+     */
+    private static void registerFallbackAmberJar(Project project) {
+        def runtimeClasspath = project.configurations.runtimeClasspath
+        Jar jarTask = project.tasks.jar as Jar
+
+        project.tasks.register(AMBER_JAR_TASK_NAME, Jar) { Jar task ->
+            task.group = 'amber'
+            task.description = 'Assembles a jar with implementation dependencies bundled and Amber dependencies downloaded at runtime.'
+            task.archiveClassifier.set('amber')
+            task.manifest.attributes(jarTask.manifest.attributes)
+            task.from(project.sourceSets.main.output)
+            task.dependsOn(runtimeClasspath)
+            task.from({ runtimeClasspath.collect { it.isDirectory() ? it : project.zipTree(it) } }) {
+                exclude(SHADOW_EXCLUDES)
+            }
+            task.duplicatesStrategy = DuplicatesStrategy.EXCLUDE
         }
     }
 }
