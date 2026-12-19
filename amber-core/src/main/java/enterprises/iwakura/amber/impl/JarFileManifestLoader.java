@@ -30,7 +30,11 @@ public class JarFileManifestLoader implements ManifestLoader {
             try (JarFile jarFile = new JarFile(jarFilePath.toFile())) {
                 Manifest manifest = jarFile.getManifest();
                 if (manifest != null) {
-                    manifests.add(parseManifest(manifest));
+                    AmberManifest parsedManifest = parseManifest(manifest);
+
+                    if (parsedManifest != null) {
+                        manifests.add(parsedManifest);
+                    }
                 }
             }
         }
